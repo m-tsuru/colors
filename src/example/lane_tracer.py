@@ -3,9 +3,9 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import cv2
 import numpy as np
@@ -15,6 +15,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import colors
+import cones
 import shapes
 
 if TYPE_CHECKING:
@@ -52,6 +53,7 @@ ROI_COLOR_BGR = (0, 200, 0)
 TARGET_COLOR_BGR = (0, 255, 255)
 REFERENCE_COLOR_BGR = (255, 150, 0)
 DEFAULT_SIGN_CONFIG = shapes.ShapeConfig(color="sign_red", kinds=("triangle",))
+DEFAULT_CONE_CONFIG = cones.ConeConfig()
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +64,8 @@ class LaneDetection:
     midpoint: tuple[float, float] | None  # ROI原点のずれを補正した画像全体の座標。
     normalized_x: float | None
     candidate_count: int
+    target: str = "lines"
+    overview: ImageU8 | None = None
 
     @property
     def error(self) -> float | None:
@@ -175,6 +179,48 @@ def detect_lane(
     )
 
 
+def detect_cone_lane(
+    frame: ImageU8,
+    config: cones.ConeConfig | None = None,
+) -> LaneDetection:
+    detection = cones.detect_cones(frame, config)
+    centroids = (
+        tuple(cone.centroid for cone in detection.pair)
+        if detection.pair is not None
+        else ()
+    )
+    return LaneDetection(
+        detection.roi_box,
+        detection.mask,
+        centroids,
+        detection.midpoint,
+        detection.normalized_x,
+        len(detection.candidates),
+        "cones",
+        detection.result,
+    )
+
+
+def detect_route(
+    frame: ImageU8,
+    track: Literal["lines", "cones"],
+    cone_config: cones.ConeConfig | None = None,
+) -> LaneDetection:
+    return (
+        detect_cone_lane(frame, cone_config) if track == "cones" else detect_lane(frame)
+    )
+
+
+def sign_config_for_track(
+    config: shapes.ShapeConfig | None,
+    track: Literal["lines", "cones"],
+) -> shapes.ShapeConfig | None:
+    # 走路の上向きのコーンと、停止用の下向き標識を区別する。
+    if config is not None and track == "cones":
+        return replace(config, triangle_orientation="down")
+    return config
+
+
 def normalized_line_positions(
     detection: LaneDetection,
     width: int,
@@ -198,7 +244,9 @@ def format_lane_detection(detection: LaneDetection, width: int) -> str:
         if detection.normalized_x is None
         else f"x_n={detection.normalized_x:.3f} error={detection.error:+.3f}"
     )
-    return f"{center} candidates={detection.candidate_count} lines=[{lines}]"
+    return (
+        f"{center} candidates={detection.candidate_count} {detection.target}=[{lines}]"
+    )
 
 
 def compute_motor_speeds(error: float | None) -> tuple[float, float]:
@@ -226,7 +274,8 @@ def draw_lane_detection(
     detection: LaneDetection,
     status: str = "",
 ) -> ImageU8:
-    annotated = colors.draw_centroids(frame.copy(), detection.centroids)
+    background = frame if detection.overview is None else detection.overview
+    annotated = colors.draw_centroids(background.copy(), detection.centroids)
     x0, y0, x1, y1 = detection.roi_box
     cv2.rectangle(annotated, (x0, y0), (x1 - 1, y1 - 1), ROI_COLOR_BGR, 1)
     reference_x = round((frame.shape[1] - 1) * CENTER_X_NORMALIZED)
@@ -237,7 +286,7 @@ def draw_lane_detection(
         REFERENCE_COLOR_BGR,
         1,
     )
-    label = "STOP: need two black lines"
+    label = f"STOP: need two {detection.target}"
     if detection.midpoint is not None:
         left, right = detection.centroids
         midpoint = (round(detection.midpoint[0]), round(detection.midpoint[1]))
@@ -293,9 +342,13 @@ def show_triangle_detection(detection: shapes.ShapeDetectionResult | None) -> No
 def run_preview(
     sign_config: shapes.ShapeConfig | None = None,
     sign_rois: Sequence[NormalizedROI] | None = None,
+    *,
+    track: Literal["lines", "cones"] = "lines",
+    cone_config: cones.ConeConfig | None = None,
 ) -> None:
     """GPIO・シリアル通信を開始せず、静止状態の検出を確認する。"""
     cap = colors.open_camera(colors.CAMERA_INDEX, WIDTH, HEIGHT)
+    sign_config = sign_config_for_track(sign_config, track)
     try:
         while True:
             ok, raw_frame = cap.read()
@@ -303,7 +356,7 @@ def run_preview(
                 msg = "Failed to capture frame from camera"
                 raise RuntimeError(msg)
             frame = cast("ImageU8", raw_frame)
-            detection = detect_lane(frame)
+            detection = detect_route(frame, track, cone_config)
             sign_detection = None
             if sign_config is not None:
                 sign_detection = shapes.detect_shapes(frame, sign_config, sign_rois)
@@ -333,6 +386,9 @@ def run_tracking(
     cap: cv2.VideoCapture,
     sign_config: shapes.ShapeConfig | None = None,
     sign_rois: Sequence[NormalizedROI] | None = None,
+    *,
+    track: Literal["lines", "cones"] = "lines",
+    cone_config: cones.ConeConfig | None = None,
 ) -> None:
     from RPi import GPIO  # noqa: PLC0415
 
@@ -340,6 +396,7 @@ def run_tracking(
 
     # 三角標識による停止は、一度認識したら画面から消えても維持する。
     stop_trigger = shapes.ShapeTrigger(mode="latched")
+    sign_config = sign_config_for_track(sign_config, track)
     while True:
         ok, raw_frame = cap.read()
         if not ok or raw_frame is None:
@@ -347,7 +404,7 @@ def run_tracking(
             raise RuntimeError(msg)
 
         frame = cast("ImageU8", raw_frame)
-        detection = detect_lane(frame)
+        detection = detect_route(frame, track, cone_config)
         sign_detection = None
         if sign_config is not None:
             sign_detection = shapes.detect_shapes(frame, sign_config, sign_rois)
@@ -357,7 +414,7 @@ def run_tracking(
             status = "STOP: triangle sign recognized"
         elif detection.error is None:
             r3pi.stop()
-            status = f"STOP: detected {len(detection.centroids)}/{LINE_COUNT} lines"
+            status = f"STOP: detected {len(detection.centroids)}/{LINE_COUNT} {detection.target}"
         else:
             left, right = compute_motor_speeds(detection.error)
             r3pi.left_motor(left)
@@ -376,7 +433,7 @@ def run_tracking(
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Follow the midpoint of two black lane lines.",
+        description="Follow a corridor marked by black lines or red cones.",
     )
     parser.add_argument(
         "--preview",
@@ -384,9 +441,35 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Inspect detections without initializing GPIO or motors (q/Esc to quit)",
     )
     parser.add_argument(
+        "--track",
+        choices=("lines", "cones"),
+        default="lines",
+        help="Corridor boundaries to follow (default: lines)",
+    )
+    parser.add_argument(
+        "--cone-roi",
+        nargs=4,
+        type=float,
+        default=DEFAULT_CONE_CONFIG.roi,
+        metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
+        help="Normalized cone detection window (default: 0 0.35 1 1)",
+    )
+    parser.add_argument(
+        "--cone-lookahead",
+        type=float,
+        default=DEFAULT_CONE_CONFIG.lookahead_y,
+        help="Image-height ratio at which to choose a cone pair (default: 0.75)",
+    )
+    parser.add_argument(
+        "--cone-min-area",
+        type=float,
+        default=DEFAULT_CONE_CONFIG.min_area,
+        help="Minimum cone contour area in pixels squared (default: 8)",
+    )
+    parser.add_argument(
         "--stop-on-triangle",
         action="store_true",
-        help="Stop and stay stopped after recognizing a triangular sign",
+        help="Stop after recognizing a triangular sign (downward signs only in cone mode)",
     )
     parser.add_argument(
         "--sign-color",
@@ -413,6 +496,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    cone_config = None
+    if args.track == "cones":
+        cone_config = cones.ConeConfig(
+            roi=tuple(args.cone_roi),
+            lookahead_y=args.cone_lookahead,
+            min_area=args.cone_min_area,
+        )
     sign_config = None
     if args.stop_on_triangle:
         sign_config = shapes.ShapeConfig(
@@ -421,7 +511,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             min_area=args.sign_min_area,
         )
     if args.preview:
-        run_preview(sign_config, args.sign_roi)
+        run_preview(
+            sign_config,
+            args.sign_roi,
+            track=args.track,
+            cone_config=cone_config,
+        )
         return
 
     # インポートだけでGPIOやシリアル通信を開始しないよう、実行時に読み込む。
@@ -447,7 +542,13 @@ def main(argv: Sequence[str] | None = None) -> None:
 
         cap = colors.open_camera(colors.CAMERA_INDEX, WIDTH, HEIGHT)
         cap_sleep(cap, 30)
-        run_tracking(cap, sign_config, args.sign_roi)
+        run_tracking(
+            cap,
+            sign_config,
+            args.sign_roi,
+            track=args.track,
+            cone_config=cone_config,
+        )
     finally:
         # 例外やCtrl+Cで終了した場合も、先にモーターを停止する。
         try:

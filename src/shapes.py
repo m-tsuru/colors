@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 SHAPE_VERTICES = {3: "triangle", 4: "quadrilateral"}
 SHAPE_NAMES = tuple(SHAPE_VERTICES.values())
 TRIGGER_MODES = ("visible", "latched")
+TRIANGLE_ORIENTATIONS = ("any", "up", "down")
 DEFAULT_SPEED = 0.12
 MAX_APPROXIMATION_RATIO = 0.1
 HSV_LIMITS = (180, 255, 255)
@@ -86,6 +87,7 @@ class ShapeConfig:
     kernel_size: int = 3
     dilate_iterations: int = 1  # 開閉処理後の追加膨張。0で無効。
     reject_border_touching: bool = True  # 検出窓で切れた図形を除外する。
+    triangle_orientation: Literal["any", "up", "down"] = "any"
 
     def __post_init__(self) -> None:
         if self.hsv_ranges is not None:
@@ -96,6 +98,9 @@ class ShapeConfig:
             colors.validate_target_colors((self.color,))
         if not self.kinds or any(kind not in SHAPE_NAMES for kind in self.kinds):
             msg = f"kinds must contain one or more of {SHAPE_NAMES}"
+            raise ValueError(msg)
+        if self.triangle_orientation not in TRIANGLE_ORIENTATIONS:
+            msg = f"triangle_orientation must be one of {TRIANGLE_ORIENTATIONS}"
             raise ValueError(msg)
         self._validate_geometry()
         if (
@@ -202,6 +207,18 @@ def approximate_shape_polygon(
     return polygon
 
 
+def matches_triangle_orientation(
+    polygon: Contour,
+    orientation: Literal["any", "up", "down"],
+) -> bool:
+    if orientation == "any":
+        return True
+    ys = polygon.reshape(-1, 2)[:, 1]
+    mid_y = (float(np.min(ys)) + float(np.max(ys))) / 2
+    bottom_vertices = np.count_nonzero(ys > mid_y)
+    return bottom_vertices == (1 if orientation == "down" else 2)
+
+
 def classify_contour(
     contour: Contour,
     frame_area: int,
@@ -214,6 +231,11 @@ def classify_contour(
     polygon = approximate_shape_polygon(contour, centroid.area, config)
     kind = SHAPE_VERTICES.get(len(polygon))
     if kind not in config.kinds or not cv2.isContourConvex(polygon):
+        return None
+    if kind == "triangle" and not matches_triangle_orientation(
+        polygon,
+        config.triangle_orientation,
+    ):
         return None
     hull_area = cv2.contourArea(cv2.convexHull(contour))
     solidity = centroid.area / hull_area if hull_area > 0 else 0.0
