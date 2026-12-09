@@ -221,6 +221,18 @@ def overlay_red_contour(image: ImageU8, contour_mask: ImageU8) -> ImageU8:
     return overlaid
 
 
+def compute_contour_centroid(
+    contour: NDArray[np.int32],
+    min_area: float = DEFAULT_MIN_BLOB_AREA,
+) -> BlobCentroid | None:
+    """面積ゼロ・微小輪郭を除外し、輪郭の重心を求める。"""
+    moments = cv2.moments(contour)
+    area = moments["m00"]
+    if area <= 0 or area < min_area:
+        return None
+    return BlobCentroid(0, moments["m10"] / area, moments["m01"] / area, area)
+
+
 def find_blob_centroids(
     mask: ImageU8,
     min_area: float = DEFAULT_MIN_BLOB_AREA,
@@ -232,13 +244,10 @@ def find_blob_centroids(
     )
     raw_blobs: list[tuple[float, float, float]] = []
     for contour in contours:
-        moments = cv2.moments(contour)
-        area = moments["m00"]
-        if area <= 0 or area < min_area:
+        blob = compute_contour_centroid(cast("NDArray[np.int32]", contour), min_area)
+        if blob is None:
             continue
-        x_g = moments["m10"] / area
-        y_g = moments["m01"] / area
-        raw_blobs.append((area, x_g, y_g))
+        raw_blobs.append((blob.area, blob.x, blob.y))
 
     raw_blobs.sort(key=lambda item: item[0], reverse=True)
     return tuple(
