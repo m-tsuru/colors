@@ -444,7 +444,20 @@ def open_camera(camera_index: int, width: int, height: int) -> cv2.VideoCapture:
     return cap
 
 
-def parse_args() -> argparse.Namespace:
+def load_image(image_path: Path) -> ImageU8:
+    if not image_path.is_file():
+        msg = f"Image file not found: {image_path}"
+        raise FileNotFoundError(msg)
+
+    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    if image is None:
+        msg = f"Failed to load image: {image_path}"
+        raise RuntimeError(msg)
+
+    return cast("ImageU8", image)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     default_colors = " ".join(DEFAULT_TARGET_COLORS)
     parser = argparse.ArgumentParser(
         description="Detect one or more colors with OpenCV and save intermediate and result images.",
@@ -462,6 +475,12 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
         help=f"Directory to save intermediate and result images (default: {DEFAULT_OUTPUT_DIR})",
+    )
+    parser.add_argument(
+        "--image",
+        type=Path,
+        default=None,
+        help="Path to an input image file (uses webcam if omitted)",
     )
     parser.add_argument(
         "--camera",
@@ -544,9 +563,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Capture one frame, save images to output-dir, and exit without GUI",
+        help="Process one frame (from webcam or input image), save images to output-dir, and exit without GUI",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def capture_single_frame(cap: cv2.VideoCapture) -> ImageU8:
@@ -563,15 +582,11 @@ def capture_single_frame(cap: cv2.VideoCapture) -> ImageU8:
     return frame
 
 
-def run_interactive(
-    cap: cv2.VideoCapture,
-    target_colors: Sequence[str],
-    output_dir: Path,
+def print_detection_config(
+    color_names: tuple[str, ...],
     morphology: MorphologyConfig,
     centroid_config: CentroidConfig,
 ) -> None:
-    color_names = validate_target_colors(target_colors)
-    mask_window = f"mask ({' + '.join(color_names)})"
     print(f"Detecting colors: {', '.join(color_names)}", flush=True)
     print(
         f"Morphology: erode={morphology.erode}, dilate={morphology.dilate}, "
@@ -585,6 +600,83 @@ def run_interactive(
         f"Centroids: enabled={centroid_config.enabled}, min_area={centroid_config.min_area}",
         flush=True,
     )
+
+
+def run_once(
+    frame: ImageU8,
+    target_colors: Sequence[str],
+    output_dir: Path,
+    morphology: MorphologyConfig,
+    centroid_config: CentroidConfig,
+) -> None:
+    detection = detect_colors(
+        frame,
+        target_colors,
+        morphology=morphology,
+        centroid_config=centroid_config,
+    )
+    if centroid_config.enabled:
+        print_centroids(detection.centroids)
+    saved_paths = save_images(detection, output_dir)
+    print_saved_paths(saved_paths)
+
+
+def run_interactive_image(
+    frame: ImageU8,
+    target_colors: Sequence[str],
+    output_dir: Path,
+    morphology: MorphologyConfig,
+    centroid_config: CentroidConfig,
+) -> None:
+    color_names = validate_target_colors(target_colors)
+    mask_window = f"mask ({' + '.join(color_names)})"
+    print_detection_config(color_names, morphology, centroid_config)
+    print(
+        "Press 's' to save images, or 'q' / 'Esc' to quit (auto-saves if not yet saved).",
+        flush=True,
+    )
+
+    detection = detect_colors(
+        frame,
+        color_names,
+        morphology=morphology,
+        centroid_config=centroid_config,
+    )
+    if centroid_config.enabled:
+        print_centroids(detection.centroids)
+
+    has_saved = False
+    try:
+        cv2.imshow("frame", detection.original)
+        cv2.imshow(mask_window, detection.combined_mask)
+        cv2.imshow("result", detection.result)
+
+        while True:
+            key = cv2.waitKey(WAIT_KEY_MS) & KEY_MASK
+            if key in SAVE_KEYS:
+                saved_paths = save_images(detection, output_dir)
+                print_saved_paths(saved_paths)
+                has_saved = True
+            elif key in QUIT_KEYS:
+                break
+    finally:
+        cv2.destroyAllWindows()
+
+    if not has_saved:
+        saved_paths = save_images(detection, output_dir)
+        print_saved_paths(saved_paths)
+
+
+def run_interactive(
+    cap: cv2.VideoCapture,
+    target_colors: Sequence[str],
+    output_dir: Path,
+    morphology: MorphologyConfig,
+    centroid_config: CentroidConfig,
+) -> None:
+    color_names = validate_target_colors(target_colors)
+    mask_window = f"mask ({' + '.join(color_names)})"
+    print_detection_config(color_names, morphology, centroid_config)
     print(
         "Press 's' to save images, or 'q' / 'Esc' to quit (auto-saves if not yet saved).",
         flush=True,
@@ -653,20 +745,37 @@ def main() -> None:
         min_area=args.min_blob_area,
     )
 
+    if args.image is not None:
+        frame = load_image(args.image)
+        if args.once:
+            run_once(
+                frame,
+                target_colors,
+                args.output_dir,
+                morphology,
+                centroid_config,
+            )
+        else:
+            run_interactive_image(
+                frame,
+                target_colors,
+                args.output_dir,
+                morphology,
+                centroid_config,
+            )
+        return
+
     cap = open_camera(args.camera, args.width, args.height)
     try:
         if args.once:
             frame = capture_single_frame(cap)
-            detection = detect_colors(
+            run_once(
                 frame,
                 target_colors,
-                morphology=morphology,
-                centroid_config=centroid_config,
+                args.output_dir,
+                morphology,
+                centroid_config,
             )
-            if centroid_config.enabled:
-                print_centroids(detection.centroids)
-            saved_paths = save_images(detection, args.output_dir)
-            print_saved_paths(saved_paths)
         else:
             run_interactive(
                 cap,
